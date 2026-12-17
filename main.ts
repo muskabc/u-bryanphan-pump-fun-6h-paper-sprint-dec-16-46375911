@@ -1,20 +1,17 @@
 // Lantern Sprint — a deterministic paper-trading bot for pumpfun-replay/v2.
 //
-// Idea, in one paragraph: a pump.fun curve's first minutes are its whole
-// story. Most launches attract nothing; the ones that pull several SOL of
-// real reserves within their first ~200 slots have found a crowd, and that
-// crowd usually keeps arriving for a while before the inevitable fade.
-// Chasing established curves later, by contrast, buys other people's exit
-// liquidity. So this bot snipes only very young curves that have already
-// proven demand (real reserves up, sells still a minority, price not yet
-// vertical), then scales into the ones that keep working — the 1%-of-
-// reserve order cap is per batch, so a growing curve lets the position
-// grow with it, up to a hard per-mint cost ceiling. It leaves on a hard
-// stop, a trailing stop once well in profit, a liquidity drain, or a time
-// stop. Separately, if launch entries alone have not banked enough
-// distinct round trips, small "qualification" round trips on liquid coins
-// make sure the >=20 distinct-coin guardrail is met.
-//
+// Idea, in one paragraph: with 2-slot latency and ~1.25% curve fees each
+// way, chasing pump.fun momentum is a losing game — by the time a buy
+// fills, the move that attracted it is over, and the exit pays the same
+// toll. So this bot trades rarely and small. Its main entries are
+// "graduation watch" buys: curves already holding 55-70 SOL of real
+// reserves (most of the way to the ~85 SOL completion) whose reserves
+// are still arriving fast, with broad buying and sells in the minority.
+// Completion reprices a curve sharply, so a handful of capped tickets
+// with a hard stop, a trailing stop, and a time stop carry the upside
+// while the downside per ticket stays bounded. Separately, tiny
+// qualification round trips on liquid coins bank the >=20 distinct-coin
+// guardrail early and cheaply, relaxing late if the count is short.
 // Everything is a pure function of the batches seen: no clock, no RNG,
 // no environment. Amounts are lamports (bigint) where they touch orders.
 
@@ -24,17 +21,17 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000n;
 
 // ---- tunables (coarse, chosen from the market structure, not one window) --
-const MAIN_MIN_RESERVE = 50n * SOL; // graduation watch: real SOL already in the curve
-const MAIN_MAX_RESERVE = 72n * SOL; // past here the completion price is mostly paid for
-const MAIN_MAX_TICKET = 550_000_000n; // 0.55 SOL ceiling per graduation buy
+const MAIN_MIN_RESERVE = 55n * SOL; // graduation watch: real SOL already in the curve
+const MAIN_MAX_RESERVE = 70n * SOL; // past here the completion price is mostly paid for
+const MAIN_MAX_TICKET = 350_000_000n; // 0.35 SOL ceiling per graduation buy
 const MAX_POSITION_COST = 900_000_000n; // 0.90 SOL ceiling per mint, all scale-ins included
 const LAUNCH_MAX_AGE = 180; // slots since creation; the launch wave is brief
 const QUAL_TICKET = 20_000_000n; // 0.03 SOL qualification round trips
 const QUAL_TARGET = 26; // distinct round trips to bank (guardrail is 20)
 const STOP_RATIO = 0.88; // exit a launch position worth <= 86% of its cost
-const TRAIL_ARM = 1.22; // trailing stop arms once value >= 128% of cost
-const TRAIL_GIVEBACK = 0.88; // ...and fires 12% below the peak value ratio
-const TAKE_PROFIT = 1.35; // bank the graduation pop outright
+const TRAIL_ARM = 1.18; // trailing stop arms once value >= 128% of cost
+const TRAIL_GIVEBACK = 0.90; // ...and fires 12% below the peak value ratio
+const TAKE_PROFIT = 1.25; // bank the graduation pop outright
 const MAIN_TIME_STOP = 3000; // slots; a graduation that has not happened by then is sold
 const QUAL_TIME_STOP = 450; // slots; qualification holds are brief
 
@@ -250,7 +247,7 @@ function mainCandidate(state: BotState, mint: string, now: number): Candidate | 
     if (b.prices[i].slot <= now - 600) break;
   }
   const velocity = reserveSol - reserveThen; // SOL of reserves per ~600 slots
-  if (velocity < 6) return null;
+  if (velocity < 10) return null;
 
   const p = priceOf(state, mint);
   const w = windowStats(b, now, 900, p);
@@ -369,7 +366,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   for (const c of mains) {
     if (free <= 0 || orders.length >= maxOrders || mainBuysInWindow >= 3) break;
     if (state.freeCashLamports() < c.ticket + 2_000_000n) break;
-    orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 300 });
+    orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 1500 });
     const curve = state.curves.get(c.mint);
     held.set(c.mint, { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1, lastBuySlot: now });
     const b = books.get(c.mint);

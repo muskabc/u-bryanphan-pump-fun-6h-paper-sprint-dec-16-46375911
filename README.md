@@ -12,22 +12,24 @@ the two grading executions produce identical action logs.
 
 ## Strategy
 
-- **Main entries** buy only curves that already hold 8–78 SOL of real
-  reserves (so the 1%-of-reserve order cap allows a meaningful ticket
-  and exits have somewhere to go), with broad one-sided flow over the
-  last ~900 slots: at least 9 distinct buyers, buy volume at least
-  1.9× sell volume, no single buy dominating, and a price up 7–85%
-  (rising, not vertical). Tickets are capped at 0.85 SOL and 20% of
-  free cash; at most two main entries per 140 slots.
-- **Exits** are mechanical: −16% hard stop, bank at +90%, a trailing
-  stop that arms at +28% and fires 15% below the peak, a liquidity
+With 2-slot latency and ~1.25% curve fees each way, chasing momentum
+loses: by the time a buy fills, the move is over. This bot trades
+rarely and small.
+
+- **Graduation-watch entries**: curves already holding 55–70 SOL of
+  real reserves (most of the way to the ~85 SOL completion) whose
+  reserves are still arriving fast (≥10 SOL per ~600 slots), with at
+  least 8 distinct recent buyers, sells in the minority, and price up
+  2–90% over ~900 slots. Tickets are capped at 0.35 SOL and 20% of
+  free cash, one entry per mint.
+- **Exits** are mechanical: −12% hard stop, bank at +25%, a trailing
+  stop that arms at +18% and fires 10% below the peak, a liquidity
   drain exit if real reserves fall 38% from entry, and time stops.
-- **Qualification round trips**: small 0.03 SOL buys on liquid, active
-  coins, sold within ~520 slots, banked early until 26 distinct coins
-  have round-tripped — comfortably above the 20-coin guardrail even if
-  the momentum screen stays quiet. Late in the run the filters relax
-  if the count is still short.
-- **Equity brake**: below 7.4 SOL of marked equity, main entries stop.
+- **Qualification round trips**: small 0.02 SOL buys on liquid, active
+  coins, sold within ~450 slots, until 26 distinct coins have
+  round-tripped — comfortably above the 20-coin guardrail. Late in
+  the run the filters relax if the count is still short.
+- **Equity brake**: below 6.2 SOL of marked equity, main entries stop.
 
 ## Layout
 
