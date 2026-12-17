@@ -24,18 +24,18 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000n;
 
 // ---- tunables (coarse, chosen from the market structure, not one window) --
-const MAIN_MIN_RESERVE = 2_500_000_000n; // real SOL in curve before a launch buy
+const MAIN_MIN_RESERVE = 3n * SOL; // real SOL in curve before a launch buy
 const MAIN_MAX_RESERVE = 60n * SOL; // already huge in its first minutes: too vertical
 const MAIN_MAX_TICKET = 300_000_000n; // 0.30 SOL ceiling per launch buy (scale-ins add more)
 const MAX_POSITION_COST = 900_000_000n; // 0.90 SOL ceiling per mint, all scale-ins included
-const LAUNCH_MAX_AGE = 220; // slots since creation; the launch wave is brief
+const LAUNCH_MAX_AGE = 180; // slots since creation; the launch wave is brief
 const QUAL_TICKET = 30_000_000n; // 0.03 SOL qualification round trips
 const QUAL_TARGET = 26; // distinct round trips to bank (guardrail is 20)
-const STOP_RATIO = 0.78; // exit a launch position worth <= 78% of its cost (young curves swing hard)
-const TRAIL_ARM = 1.35; // trailing stop arms once value >= 128% of cost
+const STOP_RATIO = 0.86; // exit a launch position worth <= 86% of its cost
+const TRAIL_ARM = 1.45; // trailing stop arms once value >= 128% of cost
 const TRAIL_GIVEBACK = 0.82; // ...and fires 18% below the peak value ratio
-const TAKE_PROFIT = 2.2; // bank a better-than-double outright
-const MAIN_TIME_STOP = 1800; // slots; a launch that has not paid by then is sold
+const TAKE_PROFIT = 1.42; // bank a solid launch pop outright; most fade after it
+const MAIN_TIME_STOP = 1200; // slots; a launch that has not paid by then is sold
 const QUAL_TIME_STOP = 520; // slots; qualification holds are brief
 
 interface TradeMark {
@@ -204,9 +204,8 @@ function exitReason(state: BotState, mint: string, h: Held, now: number): string
   if (curve && h.entryReserve > 0n && curve.real_quote_reserves * 100n < h.entryReserve * 62n) {
     return 'liquidity-drain';
   }
-  if (age >= MAIN_TIME_STOP && ratio < 1.15) return 'time-stop';
-  if (age >= MAIN_TIME_STOP * 2 && ratio < 1.6) return 'max-hold';
-  if (age >= MAIN_TIME_STOP * 4) return 'hard-max-hold';
+  if (age >= MAIN_TIME_STOP && ratio < 1.05) return 'time-stop';
+  if (age >= MAIN_TIME_STOP * 2) return 'max-hold';
   return null;
 }
 
@@ -232,7 +231,7 @@ function mainCandidate(state: BotState, mint: string, now: number): Candidate | 
 
   const p = priceOf(state, mint);
   const sinceBirth = windowStats(b, now, LAUNCH_MAX_AGE + 60, p);
-  if (sinceBirth.trades < 3 || sinceBirth.buyers < 2) return null;
+  if (sinceBirth.trades < 1 || sinceBirth.buyers < 1) return null;
   // Demand proven, exit not started: sells are still a clear minority.
   if (sinceBirth.sellSol > sinceBirth.buySol * 0.55) return null;
   // Not already vertical: if the price has more than ~2.2x'd from the
@@ -318,35 +317,6 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // 1b) Scale into launch positions that are still working. The order cap
-  //     is 1% of real reserves per batch, so as a young curve gathers SOL
-  //     the position may grow with it — but only while the price holds up,
-  //     the curve is still young, and total cost stays under the ceiling.
-  for (const [mint, h] of held) {
-    if (orders.length >= maxOrders) break;
-    if (h.kind !== 'main') continue;
-    const pos = state.positions.get(mint);
-    const curve = state.curves.get(mint);
-    if (!pos || !curve || curve.complete || curve.created_slot === null) continue;
-    if (now - curve.created_slot > 1000) continue;
-    if (now - h.lastBuySlot < 70) continue;
-    if (pos.cost_lamports >= MAX_POSITION_COST) continue;
-    const buyPending = [...state.pending.values()].some((x) => x.order.mint === mint && x.order.side === 'buy');
-    if (buyPending) continue;
-    const costSol = Number(pos.cost_lamports) / 1e9;
-    const ratio = costSol > 0 ? exitValueSol(state, mint, pos.token_amount) / costSol : 0;
-    if (ratio < 0.94) continue; // do not average into a fading launch
-    const cap = state.maxBuyLamports(mint);
-    let ticket = (cap * 96n) / 100n;
-    if (ticket > MAIN_MAX_TICKET) ticket = MAIN_MAX_TICKET;
-    const room = MAX_POSITION_COST - pos.cost_lamports;
-    if (ticket > room) ticket = room;
-    if (ticket < 25_000_000n) continue;
-    if (state.freeCashLamports() < ticket + 2_000_000n) continue;
-    orders.push({ side: 'buy', mint, quote_lamports: ticket, max_slippage_bps: 900 });
-    h.lastBuySlot = now;
-  }
-
   // 2) Entries, only from mints that traded in this batch (fresh evidence,
   //    and the scan stays cheap however large the universe grows).
   const tradedNow = new Set<string>();
@@ -357,7 +327,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   // risk entirely (qualification tickets are tiny and still allowed).
   let equitySol = Number(state.cash) / 1e9;
   for (const [mint, pos] of state.positions) equitySol += exitValueSol(state, mint, pos.token_amount);
-  const mainAllowed = equitySol > 7.4;
+  const mainAllowed = equitySol > 6.2;
 
   const committed = state.committedPositionCount();
   const slotsFree = state.hello.caps.max_open_positions - committed;
