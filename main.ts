@@ -1,16 +1,19 @@
 // Lantern Sprint — a deterministic paper-trading bot for pumpfun-replay/v2.
 //
-// Idea, in one paragraph: most pump.fun curves die quietly, a few catch a
-// wave of many distinct buyers and keep going for a while. This bot only
-// buys the second kind, and only once the curve already holds enough real
-// SOL that (a) the 1%-of-reserve order cap allows a meaningful ticket and
-// (b) exiting is not selling into an empty pool. It demands broad buying
-// (many distinct buyers, buy volume well above sell volume, no single
-// trade dominating), a price that is rising but not yet vertical, and it
-// leaves on a hard stop, a trailing stop once well in profit, a liquidity
-// drain, or a time stop. Separately, small "qualification" round trips on
-// liquid, active coins make sure the >=20 distinct-coin guardrail is met
-// early and cheaply even if the momentum screen stays quiet all window.
+// Idea, in one paragraph: a pump.fun curve's first minutes are its whole
+// story. Most launches attract nothing; the ones that pull several SOL of
+// real reserves within their first ~200 slots have found a crowd, and that
+// crowd usually keeps arriving for a while before the inevitable fade.
+// Chasing established curves later, by contrast, buys other people's exit
+// liquidity. So this bot snipes only very young curves that have already
+// proven demand (real reserves up, sells still a minority, price not yet
+// vertical), then scales into the ones that keep working — the 1%-of-
+// reserve order cap is per batch, so a growing curve lets the position
+// grow with it, up to a hard per-mint cost ceiling. It leaves on a hard
+// stop, a trailing stop once well in profit, a liquidity drain, or a time
+// stop. Separately, if launch entries alone have not banked enough
+// distinct round trips, small "qualification" round trips on liquid coins
+// make sure the >=20 distinct-coin guardrail is met.
 //
 // Everything is a pure function of the batches seen: no clock, no RNG,
 // no environment. Amounts are lamports (bigint) where they touch orders.
@@ -21,16 +24,18 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000n;
 
 // ---- tunables (coarse, chosen from the market structure, not one window) --
-const MAIN_MIN_RESERVE = 8n * SOL; // real SOL in curve before a main buy
-const MAIN_MAX_RESERVE = 78n * SOL; // near completion the upside is capped
-const MAIN_MAX_TICKET = 850_000_000n; // 0.85 SOL ceiling per main buy
+const MAIN_MIN_RESERVE = 2_500_000_000n; // real SOL in curve before a launch buy
+const MAIN_MAX_RESERVE = 60n * SOL; // already huge in its first minutes: too vertical
+const MAIN_MAX_TICKET = 300_000_000n; // 0.30 SOL ceiling per launch buy (scale-ins add more)
+const MAX_POSITION_COST = 900_000_000n; // 0.90 SOL ceiling per mint, all scale-ins included
+const LAUNCH_MAX_AGE = 220; // slots since creation; the launch wave is brief
 const QUAL_TICKET = 30_000_000n; // 0.03 SOL qualification round trips
 const QUAL_TARGET = 26; // distinct round trips to bank (guardrail is 20)
-const STOP_RATIO = 0.84; // exit a main position worth <= 84% of its cost
-const TRAIL_ARM = 1.28; // trailing stop arms once value >= 128% of cost
-const TRAIL_GIVEBACK = 0.85; // ...and fires 15% below the peak value ratio
-const TAKE_PROFIT = 1.9; // bank a near-double outright
-const MAIN_TIME_STOP = 5200; // slots; stale main positions are sold
+const STOP_RATIO = 0.78; // exit a launch position worth <= 78% of its cost (young curves swing hard)
+const TRAIL_ARM = 1.35; // trailing stop arms once value >= 128% of cost
+const TRAIL_GIVEBACK = 0.82; // ...and fires 18% below the peak value ratio
+const TAKE_PROFIT = 2.2; // bank a better-than-double outright
+const MAIN_TIME_STOP = 1800; // slots; a launch that has not paid by then is sold
 const QUAL_TIME_STOP = 520; // slots; qualification holds are brief
 
 interface TradeMark {
@@ -60,6 +65,7 @@ interface Held {
   entryReserve: bigint;
   peakRatio: number;
   sellSentSlot: number; // last slot we sent a sell (avoid spamming retries)
+  lastBuySlot: number; // last slot we sent a buy (scale-in pacing)
 }
 
 const books = new Map<string, MintBook>();
@@ -198,8 +204,9 @@ function exitReason(state: BotState, mint: string, h: Held, now: number): string
   if (curve && h.entryReserve > 0n && curve.real_quote_reserves * 100n < h.entryReserve * 62n) {
     return 'liquidity-drain';
   }
-  if (age >= MAIN_TIME_STOP && ratio < 1.12) return 'time-stop';
-  if (age >= MAIN_TIME_STOP * 2) return 'max-hold';
+  if (age >= MAIN_TIME_STOP && ratio < 1.15) return 'time-stop';
+  if (age >= MAIN_TIME_STOP * 2 && ratio < 1.6) return 'max-hold';
+  if (age >= MAIN_TIME_STOP * 4) return 'hard-max-hold';
   return null;
 }
 
@@ -215,37 +222,35 @@ function mainCandidate(state: BotState, mint: string, now: number): Candidate | 
   const b = books.get(mint);
   if (!curve || !b || curve.complete) return null;
   if (state.positions.has(mint) || held.has(mint)) return null;
-  if (b.entries >= 2 || now < b.cooldownUntil) return null;
+  if (b.entries >= 1 || now < b.cooldownUntil) return null;
+  // Only curves born inside this window, and only in their first minutes.
+  if (curve.created_slot === null) return null;
+  const age = now - curve.created_slot;
+  if (age < 0 || age > LAUNCH_MAX_AGE) return null;
   const reserve = curve.real_quote_reserves;
   if (reserve < MAIN_MIN_RESERVE || reserve > MAIN_MAX_RESERVE) return null;
-  if (now - b.firstSlot < 240) return null; // let a curve show some history
 
   const p = priceOf(state, mint);
-  const slow = windowStats(b, now, 900, p);
-  const fast = windowStats(b, now, 220, p);
-  if (slow.trades < 26 || slow.buyers < 9) return null;
-  if (fast.trades < 7 || fast.buyers < 4) return null;
-  // Broad, one-sided flow: buys dominate and no single buyer is the story.
-  if (slow.buySol < 2.2 || slow.buySol < slow.sellSol * 1.9) return null;
-  if (fast.buySol < fast.sellSol * 1.5) return null;
-  if (slow.biggestBuy > slow.buySol * 0.45) return null;
-  // Rising, but not vertical: chasing a 3x-in-minutes curve buys the top.
-  if (slow.priceChange < 0.07 || slow.priceChange > 0.85) return null;
-  if (fast.priceChange < -0.02 || fast.priceChange > 0.45) return null;
+  const sinceBirth = windowStats(b, now, LAUNCH_MAX_AGE + 60, p);
+  if (sinceBirth.trades < 3 || sinceBirth.buyers < 2) return null;
+  // Demand proven, exit not started: sells are still a clear minority.
+  if (sinceBirth.sellSol > sinceBirth.buySol * 0.55) return null;
+  // Not already vertical: if the price has more than ~2.2x'd from the
+  // first trades, the crowd we would join is the exit liquidity.
+  const firstPrice = b.prices.length > 0 ? b.prices[0].price : 0;
+  if (firstPrice > 0 && p / firstPrice > 2.2) return null;
 
   const cap = state.maxBuyLamports(mint);
   let ticket = (cap * 96n) / 100n;
   if (ticket > MAIN_MAX_TICKET) ticket = MAIN_MAX_TICKET;
   const cashCap = (state.freeCashLamports() * 20n) / 100n;
   if (ticket > cashCap) ticket = cashCap;
-  if (ticket < 60_000_000n) return null; // below 0.06 SOL the fees eat the edge
+  if (ticket < 20_000_000n) return null;
 
-  const score =
-    Math.min(slow.buyers, 40) * 2 +
-    Math.min(slow.buySol, 30) +
-    slow.priceChange * 60 +
-    fast.priceChange * 40 -
-    (slow.sellSol / Math.max(slow.buySol, 0.001)) * 10;
+  // Rank by demand velocity: reserves gathered per slot since birth,
+  // with a nod to breadth of buyers.
+  const reserveSol = Number(reserve) / 1e9;
+  const score = reserveSol / Math.max(age, 20) * 100 + Math.min(sinceBirth.buyers, 20);
   return { mint, score, ticket, kind: 'main' };
 }
 
@@ -301,7 +306,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (!h) {
       // A fill we somehow did not tag (e.g. a retried buy): adopt it as main.
       const curve = state.curves.get(mint);
-      h = { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1 };
+      h = { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1, lastBuySlot: now };
       held.set(mint, h);
     }
     const sellPending = [...state.pending.values()].some((p) => p.order.mint === mint && p.order.side === 'sell');
@@ -311,6 +316,35 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 2500 });
       h.sellSentSlot = now;
     }
+  }
+
+  // 1b) Scale into launch positions that are still working. The order cap
+  //     is 1% of real reserves per batch, so as a young curve gathers SOL
+  //     the position may grow with it — but only while the price holds up,
+  //     the curve is still young, and total cost stays under the ceiling.
+  for (const [mint, h] of held) {
+    if (orders.length >= maxOrders) break;
+    if (h.kind !== 'main') continue;
+    const pos = state.positions.get(mint);
+    const curve = state.curves.get(mint);
+    if (!pos || !curve || curve.complete || curve.created_slot === null) continue;
+    if (now - curve.created_slot > 1000) continue;
+    if (now - h.lastBuySlot < 70) continue;
+    if (pos.cost_lamports >= MAX_POSITION_COST) continue;
+    const buyPending = [...state.pending.values()].some((x) => x.order.mint === mint && x.order.side === 'buy');
+    if (buyPending) continue;
+    const costSol = Number(pos.cost_lamports) / 1e9;
+    const ratio = costSol > 0 ? exitValueSol(state, mint, pos.token_amount) / costSol : 0;
+    if (ratio < 0.94) continue; // do not average into a fading launch
+    const cap = state.maxBuyLamports(mint);
+    let ticket = (cap * 96n) / 100n;
+    if (ticket > MAIN_MAX_TICKET) ticket = MAIN_MAX_TICKET;
+    const room = MAX_POSITION_COST - pos.cost_lamports;
+    if (ticket > room) ticket = room;
+    if (ticket < 25_000_000n) continue;
+    if (state.freeCashLamports() < ticket + 2_000_000n) continue;
+    orders.push({ side: 'buy', mint, quote_lamports: ticket, max_slippage_bps: 900 });
+    h.lastBuySlot = now;
   }
 
   // 2) Entries, only from mints that traded in this batch (fresh evidence,
@@ -329,7 +363,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   const slotsFree = state.hello.caps.max_open_positions - committed;
   if (slotsFree <= 0) return orders;
 
-  // Pace limit: at most two main entries per 140 slots, so one hot minute
+  // Pace limit: at most three launch entries per 140 slots, so one hot minute
   // cannot fill the whole book with correlated curves.
   if (now - mainWindowStart >= 140) {
     mainWindowStart = now;
@@ -337,7 +371,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   }
 
   const mains: Candidate[] = [];
-  if (mainAllowed && mainBuysInWindow < 2 && now - lastMainBuySlot >= 12) {
+  if (mainAllowed && mainBuysInWindow < 3 && now - lastMainBuySlot >= 12) {
     for (const mint of tradedNow) {
       const c = mainCandidate(state, mint, now);
       if (c) mains.push(c);
@@ -347,11 +381,11 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
 
   let free = slotsFree;
   for (const c of mains) {
-    if (free <= 0 || orders.length >= maxOrders || mainBuysInWindow >= 2) break;
+    if (free <= 0 || orders.length >= maxOrders || mainBuysInWindow >= 3) break;
     if (state.freeCashLamports() < c.ticket + 2_000_000n) break;
     orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 900 });
     const curve = state.curves.get(c.mint);
-    held.set(c.mint, { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1 });
+    held.set(c.mint, { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1, lastBuySlot: now });
     const b = books.get(c.mint);
     if (b) b.entries++;
     mainBuysInWindow++;
@@ -364,11 +398,16 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   //    late in the run, if still short, relax and use every free slot.
   const distinctDone = roundTripped.size;
   const distinctOpen = [...boughtEnough].filter((m) => !roundTripped.has(m)).length;
-  if (distinctDone + distinctOpen < QUAL_TARGET && free > 0) {
-    const elapsed = now - startSlot;
-    const desperate = elapsed > 26000 && distinctDone + distinctOpen < 20;
+  const elapsed = now - startSlot;
+  // Launch entries usually bank the distinct-coin count on their own;
+  // only spend on qualification tickets when the pace says they might not.
+  const qualNeeded =
+    (elapsed > 8000 && distinctDone + distinctOpen < 18) ||
+    (elapsed > 20000 && distinctDone + distinctOpen < QUAL_TARGET);
+  if (qualNeeded && distinctDone + distinctOpen < QUAL_TARGET && free > 0) {
+    const desperate = elapsed > 40000 && distinctDone + distinctOpen < 20;
     const qualRunning = [...held.values()].filter((h) => h.kind === 'qual').length;
-    const qualCap = desperate ? free : Math.min(free, Math.max(0, 3 - qualRunning));
+    const qualCap = desperate ? free : Math.min(free, Math.max(0, 2 - qualRunning));
     if (qualCap > 0) {
       const quals: Candidate[] = [];
       for (const mint of tradedNow) {
@@ -382,7 +421,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
         if (state.freeCashLamports() < c.ticket + 2_000_000n) break;
         orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 900 });
         const curve = state.curves.get(c.mint);
-        held.set(c.mint, { kind: 'qual', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1 });
+        held.set(c.mint, { kind: 'qual', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1, lastBuySlot: now });
         placed++;
         free--;
       }
