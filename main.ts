@@ -24,19 +24,19 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000n;
 
 // ---- tunables (coarse, chosen from the market structure, not one window) --
-const MAIN_MIN_RESERVE = 3n * SOL; // real SOL in curve before a launch buy
-const MAIN_MAX_RESERVE = 60n * SOL; // already huge in its first minutes: too vertical
-const MAIN_MAX_TICKET = 300_000_000n; // 0.30 SOL ceiling per launch buy (scale-ins add more)
+const MAIN_MIN_RESERVE = 50n * SOL; // graduation watch: real SOL already in the curve
+const MAIN_MAX_RESERVE = 72n * SOL; // past here the completion price is mostly paid for
+const MAIN_MAX_TICKET = 550_000_000n; // 0.55 SOL ceiling per graduation buy
 const MAX_POSITION_COST = 900_000_000n; // 0.90 SOL ceiling per mint, all scale-ins included
 const LAUNCH_MAX_AGE = 180; // slots since creation; the launch wave is brief
-const QUAL_TICKET = 30_000_000n; // 0.03 SOL qualification round trips
+const QUAL_TICKET = 20_000_000n; // 0.03 SOL qualification round trips
 const QUAL_TARGET = 26; // distinct round trips to bank (guardrail is 20)
-const STOP_RATIO = 0.86; // exit a launch position worth <= 86% of its cost
-const TRAIL_ARM = 1.45; // trailing stop arms once value >= 128% of cost
-const TRAIL_GIVEBACK = 0.82; // ...and fires 18% below the peak value ratio
-const TAKE_PROFIT = 1.42; // bank a solid launch pop outright; most fade after it
-const MAIN_TIME_STOP = 1200; // slots; a launch that has not paid by then is sold
-const QUAL_TIME_STOP = 520; // slots; qualification holds are brief
+const STOP_RATIO = 0.88; // exit a launch position worth <= 86% of its cost
+const TRAIL_ARM = 1.22; // trailing stop arms once value >= 128% of cost
+const TRAIL_GIVEBACK = 0.88; // ...and fires 12% below the peak value ratio
+const TAKE_PROFIT = 1.35; // bank the graduation pop outright
+const MAIN_TIME_STOP = 3000; // slots; a graduation that has not happened by then is sold
+const QUAL_TIME_STOP = 450; // slots; qualification holds are brief
 
 interface TradeMark {
   slot: number;
@@ -48,6 +48,7 @@ interface TradeMark {
 interface PriceMark {
   slot: number;
   price: number; // virtual quote / virtual token, SOL per token unit
+  reserveSol: number; // real SOL reserves at that mark
 }
 
 interface MintBook {
@@ -172,7 +173,10 @@ function ingest(state: BotState, batch: Batch): void {
       });
       const p = priceOf(state, e.mint);
       const last = b.prices[b.prices.length - 1];
-      if (p > 0 && (!last || e.slot - last.slot >= 20)) b.prices.push({ slot: e.slot, price: p });
+      if (p > 0 && (!last || e.slot - last.slot >= 20)) {
+        const curve = state.curves.get(e.mint);
+        b.prices.push({ slot: e.slot, price: p, reserveSol: curve ? Number(curve.real_quote_reserves) / 1e9 : 0 });
+      }
       if (b.trades.length > 900 || b.prices.length > 400) prune(b, batch.slot);
     }
   }
@@ -194,7 +198,7 @@ function exitReason(state: BotState, mint: string, h: Held, now: number): string
   const age = now - h.entrySlot;
 
   if (h.kind === 'qual') {
-    if (ratio >= 1.09 || ratio <= 0.9 || age >= QUAL_TIME_STOP) return 'qual-done';
+    if (ratio >= 1.06 || ratio <= 0.93 || age >= QUAL_TIME_STOP) return 'qual-done';
     return null;
   }
   if (ratio <= STOP_RATIO) return 'stop';
@@ -222,34 +226,34 @@ function mainCandidate(state: BotState, mint: string, now: number): Candidate | 
   if (!curve || !b || curve.complete) return null;
   if (state.positions.has(mint) || held.has(mint)) return null;
   if (b.entries >= 1 || now < b.cooldownUntil) return null;
-  // Only curves born inside this window, and only in their first minutes.
-  if (curve.created_slot === null) return null;
-  const age = now - curve.created_slot;
-  if (age < 0 || age > LAUNCH_MAX_AGE) return null;
+  // Graduation watch: the curve is most of the way to completing
+  // (~85 SOL of real reserves) but the completion price is not yet
+  // fully paid for, and reserves are still arriving fast.
   const reserve = curve.real_quote_reserves;
   if (reserve < MAIN_MIN_RESERVE || reserve > MAIN_MAX_RESERVE) return null;
+  const reserveSol = Number(reserve) / 1e9;
+  let reserveThen = reserveSol;
+  for (let i = b.prices.length - 1; i >= 0; i--) {
+    reserveThen = b.prices[i].reserveSol;
+    if (b.prices[i].slot <= now - 600) break;
+  }
+  const velocity = reserveSol - reserveThen; // SOL of reserves per ~600 slots
+  if (velocity < 6) return null;
 
   const p = priceOf(state, mint);
-  const sinceBirth = windowStats(b, now, LAUNCH_MAX_AGE + 60, p);
-  if (sinceBirth.trades < 1 || sinceBirth.buyers < 1) return null;
-  // Demand proven, exit not started: sells are still a clear minority.
-  if (sinceBirth.sellSol > sinceBirth.buySol * 0.55) return null;
-  // Not already vertical: if the price has more than ~2.2x'd from the
-  // first trades, the crowd we would join is the exit liquidity.
-  const firstPrice = b.prices.length > 0 ? b.prices[0].price : 0;
-  if (firstPrice > 0 && p / firstPrice > 2.2) return null;
+  const w = windowStats(b, now, 900, p);
+  if (w.buyers < 8 || w.trades < 14) return null;
+  if (w.sellSol > w.buySol * 0.7) return null;
+  if (w.priceChange < 0.02 || w.priceChange > 0.9) return null;
 
   const cap = state.maxBuyLamports(mint);
   let ticket = (cap * 96n) / 100n;
   if (ticket > MAIN_MAX_TICKET) ticket = MAIN_MAX_TICKET;
   const cashCap = (state.freeCashLamports() * 20n) / 100n;
   if (ticket > cashCap) ticket = cashCap;
-  if (ticket < 20_000_000n) return null;
+  if (ticket < 100_000_000n) return null;
 
-  // Rank by demand velocity: reserves gathered per slot since birth,
-  // with a nod to breadth of buyers.
-  const reserveSol = Number(reserve) / 1e9;
-  const score = reserveSol / Math.max(age, 20) * 100 + Math.min(sinceBirth.buyers, 20);
+  const score = velocity * 4 + Math.min(w.buyers, 30) + w.priceChange * 20;
   return { mint, score, ticket, kind: 'main' };
 }
 
@@ -353,7 +357,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   for (const c of mains) {
     if (free <= 0 || orders.length >= maxOrders || mainBuysInWindow >= 3) break;
     if (state.freeCashLamports() < c.ticket + 2_000_000n) break;
-    orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 900 });
+    orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.ticket, max_slippage_bps: 300 });
     const curve = state.curves.get(c.mint);
     held.set(c.mint, { kind: 'main', entrySlot: now, entryReserve: curve?.real_quote_reserves ?? 0n, peakRatio: 1, sellSentSlot: -1, lastBuySlot: now });
     const b = books.get(c.mint);
@@ -371,11 +375,9 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   const elapsed = now - startSlot;
   // Launch entries usually bank the distinct-coin count on their own;
   // only spend on qualification tickets when the pace says they might not.
-  const qualNeeded =
-    (elapsed > 8000 && distinctDone + distinctOpen < 18) ||
-    (elapsed > 20000 && distinctDone + distinctOpen < QUAL_TARGET);
+  const qualNeeded = distinctDone + distinctOpen < QUAL_TARGET;
   if (qualNeeded && distinctDone + distinctOpen < QUAL_TARGET && free > 0) {
-    const desperate = elapsed > 40000 && distinctDone + distinctOpen < 20;
+    const desperate = elapsed > 30000 && distinctDone + distinctOpen < 20;
     const qualRunning = [...held.values()].filter((h) => h.kind === 'qual').length;
     const qualCap = desperate ? free : Math.min(free, Math.max(0, 2 - qualRunning));
     if (qualCap > 0) {
