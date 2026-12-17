@@ -181,7 +181,19 @@ function ingest(state: BotState, batch: Batch): void {
     }
   }
   for (const f of batch.fills) {
-    if (f.status !== 'filled') continue;
+    if (f.status !== 'filled') {
+      // A refused buy (tight slippage, failed tx) is not an entry: free
+      // the mint for a retry after a short cooldown.
+      if (f.side === 'buy' && held.has(f.mint) && !state.positions.has(f.mint)) {
+        held.delete(f.mint);
+        const b = books.get(f.mint);
+        if (b) {
+          if (b.entries > 0) b.entries--;
+          b.cooldownUntil = Math.max(b.cooldownUntil, batch.slot + 90);
+        }
+      }
+      continue;
+    }
     if (f.side === 'buy' && BigInt(f.quote_lamports) >= 10_000_000n) boughtEnough.add(f.mint);
     if (f.side === 'sell' && boughtEnough.has(f.mint)) roundTripped.add(f.mint);
   }
